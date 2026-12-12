@@ -79,9 +79,6 @@ pub enum IconBuildError {
     Write(String),
     #[error("macOS iconutil failed: {0}")]
     IconUtil(String),
-    #[cfg(not(target_os = "macos"))]
-    #[error("macOS icon generation is only available on macOS.")]
-    UnsupportedPlatform,
 }
 
 fn sanitize_output_name(raw: &str) -> String {
