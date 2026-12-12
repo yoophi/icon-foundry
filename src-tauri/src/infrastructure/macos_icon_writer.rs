@@ -1,4 +1,6 @@
-use std::{fs, path::Path, process::Command};
+#[cfg(target_os = "macos")]
+use std::process::Command;
+use std::{fs, path::Path};
 
 use image::{
     DynamicImage, GenericImageView, ImageFormat, Rgba, RgbaImage,
@@ -30,29 +32,23 @@ const ICON_FILES: [(&str, u32); 10] = [
 
 impl IconWriter for MacOsIconWriter {
     fn write(&self, request: &BuildIconRequest) -> Result<BuildIconResult, IconBuildError> {
-        #[cfg(not(target_os = "macos"))]
-        return Err(IconBuildError::UnsupportedPlatform);
+        let source = image::open(&request.source_path)
+            .map_err(|error| IconBuildError::Decode(error.to_string()))?;
+        let master = make_master_icon(&source);
+        let iconset_path = request.iconset_path();
+        let icns_path = request.icns_path();
 
-        #[cfg(target_os = "macos")]
-        {
-            let source = image::open(&request.source_path)
-                .map_err(|error| IconBuildError::Decode(error.to_string()))?;
-            let master = make_master_icon(&source);
-            let iconset_path = request.iconset_path();
-            let icns_path = request.icns_path();
-
-            prepare_output(&iconset_path, &icns_path)?;
-            for (filename, size) in ICON_FILES {
-                write_variant(&master, &iconset_path.join(filename), size)?;
-            }
-            run_iconutil(&iconset_path, &icns_path)?;
-
-            Ok(BuildIconResult {
-                icns_path,
-                iconset_path,
-                generated_files: ICON_FILES.len() + 1,
-            })
+        prepare_output(&iconset_path, &icns_path)?;
+        for (filename, size) in ICON_FILES {
+            write_variant(&master, &iconset_path.join(filename), size)?;
         }
+        write_icns(&iconset_path, &icns_path)?;
+
+        Ok(BuildIconResult {
+            icns_path,
+            iconset_path,
+            generated_files: ICON_FILES.len() + 1,
+        })
     }
 }
 
@@ -110,7 +106,7 @@ fn write_variant(master: &RgbaImage, path: &Path, size: u32) -> Result<(), IconB
 }
 
 #[cfg(target_os = "macos")]
-fn run_iconutil(iconset_path: &Path, icns_path: &Path) -> Result<(), IconBuildError> {
+fn write_icns(iconset_path: &Path, icns_path: &Path) -> Result<(), IconBuildError> {
     let output = Command::new("/usr/bin/iconutil")
         .args(["-c", "icns"])
         .arg(iconset_path)
@@ -131,6 +127,26 @@ fn run_iconutil(iconset_path: &Path, icns_path: &Path) -> Result<(), IconBuildEr
     }
 }
 
+// Modern ICNS elements contain PNG data. Both the container and each element
+// include their own eight-byte header in the big-endian length.
+#[cfg(not(target_os = "macos"))]
+fn write_icns(iconset_path: &Path, icns_path: &Path) -> Result<(), IconBuildError> {
+    const TYPES: [&[u8; 4]; ICON_FILES.len()] = [
+        b"icp4", b"ic11", b"icp5", b"ic12", b"ic07", b"ic13", b"ic08", b"ic14", b"ic09", b"ic10",
+    ];
+    let mut data = b"icns\0\0\0\0".to_vec();
+    for ((name, _), kind) in ICON_FILES.iter().zip(TYPES) {
+        let png = fs::read(iconset_path.join(name))
+            .map_err(|error| IconBuildError::Write(error.to_string()))?;
+        data.extend(kind);
+        data.extend(((png.len() + 8) as u32).to_be_bytes());
+        data.extend(png);
+    }
+    let size = data.len() as u32;
+    data[4..8].copy_from_slice(&size.to_be_bytes());
+    fs::write(icns_path, data).map_err(|error| IconBuildError::Write(error.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,7 +164,6 @@ mod tests {
         assert_eq!(master.get_pixel(CONTENT_OFFSET, CONTENT_OFFSET).0[3], 0);
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn writes_a_valid_icns_and_iconset() {
         let temp = tempfile::tempdir().unwrap();
@@ -167,5 +182,24 @@ mod tests {
         assert!(result.icns_path.is_file());
         assert!(result.iconset_path.join("icon_512x512@2x.png").is_file());
         assert_eq!(result.generated_files, 11);
+        let data = fs::read(result.icns_path).unwrap();
+        assert_eq!(&data[..4], b"icns");
+        assert_eq!(
+            u32::from_be_bytes(data[4..8].try_into().unwrap()) as usize,
+            data.len()
+        );
+        let mut pos = 8;
+        let mut master = false;
+        while pos < data.len() {
+            let len = u32::from_be_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            assert!(len > 8 && pos + len <= data.len());
+            if &data[pos..pos + 4] == b"ic10" {
+                let png = image::load_from_memory(&data[pos + 8..pos + len]).unwrap();
+                assert_eq!(png.dimensions(), (1024, 1024));
+                master = true;
+            }
+            pos += len;
+        }
+        assert!(master);
     }
 }
